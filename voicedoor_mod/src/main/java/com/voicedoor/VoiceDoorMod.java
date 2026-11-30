@@ -85,6 +85,27 @@ public class VoiceDoorMod {
                     + "dengan --no-auth untuk pengujian lokal.");
         }
         syncPasswordToApi();
+        syncPassphraseToApi();
+    }
+
+    /** Sama seperti password: config mod adalah sumber kebenaran on/off passphrase angka. */
+    private static void syncPassphraseToApi() {
+        boolean enabled = VoiceDoorConfig.requirePassphrase();
+        boolean queued = VoiceApiClient.tryPostJsonAsync("/passphrase",
+                VoiceApiClient.jsonObject("enabled", enabled),
+                response -> {
+                    if (response.isSuccess()) {
+                        LOGGER.info("[VoiceDoor] Passphrase angka tersinkronisasi ke API server ({}).",
+                                enabled ? "aktif" : "nonaktif");
+                    } else {
+                        LOGGER.warn("[VoiceDoor] Gagal sinkronisasi passphrase ke API server: {}. "
+                                + "Jalankan '/voicedoor passphrase {}' setelah API hidup.",
+                                response.errorMessage(), enabled ? "on" : "off");
+                    }
+                });
+        if (!queued) {
+            LOGGER.warn("[VoiceDoor] Antrean HTTP penuh, sinkronisasi passphrase dilewati.");
+        }
     }
 
     /**

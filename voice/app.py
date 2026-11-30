@@ -47,6 +47,7 @@ from src.embeddings import (  # noqa: E402
     MEL_HOP_LENGTH,
     EmbeddingUnavailableError,
     is_available as ecapa_available,
+    extract,
     log_mel_spectrogram,
 )
 from src.predict import (  # noqa: E402
@@ -67,6 +68,7 @@ from src.preprocess import (  # noqa: E402
     AudioProcessingError,
     get_audio_duration,
     load_audio,
+    preprocess_file,
     save_wav,
     scan_dataset,
 )
@@ -78,6 +80,21 @@ from src.train import (  # noqa: E402
     load_training_summary,
     train_models,
 )
+from src.verify import (  # noqa: E402
+    DEFAULT_VERIFY_THRESHOLD,
+    MIN_ENROLL_FILES,
+    MIN_ENROLL_SECONDS,
+    UTTERANCE_MAX_SECONDS,
+    EnrollmentError,
+    EnrollmentStore,
+    NotEnrolledError,
+    VerificationResult,
+)
+
+# Same bounds the API server enforces (voice_api_server.MIN/MAX_ALLOWED_THRESHOLD), so a
+# score tested here means the same thing at the door.
+VERIFY_THRESHOLD_MIN = 0.35
+VERIFY_THRESHOLD_MAX = 0.95
 
 MIME_TYPES = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac", ".ogg": "audio/ogg"}
 UPLOAD_TYPES = [ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS]
@@ -187,6 +204,34 @@ def plot_probabilities(result: PredictionResult) -> plt.Figure:
     ax.xaxis.set_major_formatter(PercentFormatter(1.0))
     ax.set_xlabel("Probability")
     ax.set_title("Probability per registered member")
+    ax.legend(loc="lower right", fontsize=8)
+    style_axes(ax)
+    fig.tight_layout()
+    return fig
+
+
+def plot_cosine_scores(scores: list[tuple[str, float]], claimed: str | None,
+                       threshold: float) -> plt.Figure:
+    """Cosine similarity to every enrolled voiceprint, with the acceptance threshold."""
+    names = [n for n, _ in scores][::-1]          # best at the top
+    values = [s for _, s in scores][::-1]
+    colors = []
+    for name, value in zip(names, values):
+        if claimed is not None and name != claimed:
+            colors.append("#94a3b8")
+        else:
+            colors.append("#16a34a" if value >= threshold else "#dc2626")
+
+    fig, ax = plt.subplots(figsize=(7, 0.55 * len(names) + 1.4))
+    bars = ax.barh(names, values, color=colors)
+    ax.axvline(threshold, color="#f59e0b", linestyle="--", linewidth=1.5,
+               label=f"Threshold ({threshold:.2f})")
+    for bar, value in zip(bars, values):
+        ax.text(max(value, 0) + 0.01, bar.get_y() + bar.get_height() / 2, f"{value:.3f}",
+                va="center", fontsize=9)
+    ax.set_xlim(min(0.0, min(values) - 0.05), 1.0)
+    ax.set_xlabel("Cosine similarity")
+    ax.set_title("Cosine similarity per enrolled voiceprint")
     ax.legend(loc="lower right", fontsize=8)
     style_axes(ax)
     fig.tight_layout()
@@ -504,10 +549,12 @@ def render_prediction(result: PredictionResult, audio_bytes: bytes, suffix: str,
                    f"below the {result.threshold:.0%} threshold.")
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("Similarity", f"{result.confidence:.1%}")
+    c1.metric("Classifier confidence", f"{result.confidence:.1%}",
+              help="Probability from the trained classifier, relative to the other members. "
+                   "This is NOT the cosine similarity the door uses - see Enroll & Verify (ECAPA).")
     c2.metric("Segments analyzed", result.n_segments)
     c3.metric("Threshold", f"{result.threshold:.0%}")
-    st.progress(min(max(result.confidence, 0.0), 1.0), text=f"Similarity: {result.confidence:.1%}")
+    st.progress(min(max(result.confidence, 0.0), 1.0), text=f"Confidence: {result.confidence:.1%}")
     st.audio(audio_bytes, format=MIME_TYPES.get(suffix, "audio/wav"))
 
     st.markdown("#### Probabilities")
@@ -605,6 +652,217 @@ def page_identify() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Page: Enroll & Verify (ECAPA + cosine similarity - the method the door uses)
+# ---------------------------------------------------------------------------
+def load_enrollment_store() -> EnrollmentStore | None:
+    """Fresh store each run: enrollments.json is tiny, and the API server may have
+    changed it since the last rerun."""
+    try:
+        return EnrollmentStore(MODELS_DIR)
+    except EnrollmentError as exc:
+        st.error(f"Could not read the voiceprints: {exc}")
+        return None
+
+
+def render_enrollment_section(store: EnrollmentStore) -> None:
+    st.subheader("1 · Voiceprints")
+    st.caption(
+        f"A voiceprint is the mean ECAPA embedding of all of a member's samples in "
+        f"`data/raw/<name>/`. Needs at least {MIN_ENROLL_FILES} recordings and "
+        f"{MIN_ENROLL_SECONDS:.0f} s of speech. No training, no second member needed."
+    )
+
+    dataset = {name: files for name, files in scan_dataset(DATA_DIR).items() if files}
+    summary = store.summary()
+    enrolled_lower = {n.lower(): n for n in summary}
+    rows = []
+    for name in sorted(set(dataset) | set(summary), key=str.lower):
+        info = summary.get(enrolled_lower.get(name.lower(), ""), None)
+        rows.append({
+            "Member": name,
+            "Samples": len(dataset.get(name, [])),
+            "Voiceprint": "✅ Enrolled" if info else "— not enrolled",
+            "Cohesion (mean)": info["self_similarity_mean"] if info else None,
+            "Worst sample": info["self_similarity_min"] if info else None,
+            "Updated": info["updated_at"] if info else "",
+        })
+    if not rows:
+        st.info("No samples yet. Add some in **Register Member** first.")
+        return
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.caption("Cohesion = how similar a member's own samples are to their voiceprint. "
+               "Below ~0.55 the samples are inconsistent (different mic/room) - re-record in one session.")
+
+    col_pick, col_btn = st.columns([3, 1])
+    choices = ["All members"] + sorted(dataset, key=str.lower)
+    target = col_pick.selectbox("Enroll / re-enroll", choices, key="enroll_target")
+    col_btn.write("")  # align the button with the selectbox
+    if col_btn.button("🔐 Enroll", type="primary", use_container_width=True, disabled=not dataset):
+        try:
+            with st.spinner("Computing ECAPA voiceprint(s)..."):
+                if target == "All members":
+                    done, failed = store.enroll_all(DATA_DIR)
+                else:
+                    done, failed = [store.enroll(target, DATA_DIR)], []
+        except EnrollmentError as exc:
+            st.error(str(exc))
+            return
+        except EmbeddingUnavailableError as exc:
+            st.error(f"ECAPA encoder unavailable: {exc}")
+            return
+        for e in done:
+            flash("success", f"Enrolled **{e.name}**: {e.n_files} files, {e.n_segments} segment(s), "
+                             f"cohesion {e.self_similarity_mean:.3f}.")
+        for name, err in failed:
+            flash("warning", f"**{name}** not enrolled: {err}")
+        st.rerun()
+
+    if store.members:
+        with st.expander("Remove a voiceprint"):
+            st.caption("Removes only the voiceprint - the audio samples stay in `data/raw/`.")
+            victim = st.selectbox("Voiceprint", store.members, key="remove_voiceprint")
+            if st.button("Remove voiceprint", key="remove_voiceprint_btn"):
+                store.remove(victim)
+                flash("success", f"Removed the voiceprint of **{victim}**.")
+                st.rerun()
+
+
+def render_verification(result: VerificationResult | None, scores: list[tuple[str, float]],
+                        threshold: float, cleaned: np.ndarray, audio_bytes: bytes, suffix: str) -> None:
+    if result is not None:
+        if result.accepted:
+            badge = '<span class="badge badge-green">✔ ACCEPTED - the door would open</span>'
+            name_class = "speaker-known"
+        else:
+            badge = '<span class="badge badge-red">✖ REJECTED - the door stays closed</span>'
+            name_class = "speaker-unknown"
+        st.markdown(badge, unsafe_allow_html=True)
+        st.markdown(f'<div class="speaker-name {name_class}">{html.escape(result.member)}</div>',
+                    unsafe_allow_html=True)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Cosine similarity", f"{result.similarity:.3f}",
+                  delta=f"{result.similarity - threshold:+.3f} vs threshold")
+        c2.metric("Threshold", f"{threshold:.2f}")
+        c3.metric("Segments", result.n_segments)
+        if result.best_other:
+            c4.metric(f"Closest other: {result.best_other}", f"{result.best_other_similarity:.3f}")
+        if result.best_other and result.best_other_similarity >= result.similarity:
+            st.warning(f"**{result.best_other}** scores higher than **{result.member}** on this "
+                       f"recording. The door only checks the claimed member, but this voice is "
+                       f"closer to someone else.")
+    else:
+        best_name, best_score = scores[0]
+        known = best_score >= threshold
+        badge = ('<span class="badge badge-green">✔ Matches an enrolled voiceprint</span>' if known
+                 else '<span class="badge badge-red">✖ No voiceprint above the threshold</span>')
+        st.markdown(badge, unsafe_allow_html=True)
+        label = best_name if known else "Unknown Voice"
+        st.markdown(f'<div class="speaker-name {"speaker-known" if known else "speaker-unknown"}">'
+                    f'{html.escape(label)}</div>', unsafe_allow_html=True)
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Best cosine similarity", f"{best_score:.3f}", delta=f"{best_score - threshold:+.3f} vs threshold")
+        c2.metric("Threshold", f"{threshold:.2f}")
+        if len(scores) > 1:
+            c3.metric("Margin over #2", f"{best_score - scores[1][1]:.3f}",
+                      help="Small margins mean two voiceprints are hard to tell apart.")
+
+    st.audio(audio_bytes, format=MIME_TYPES.get(suffix, "audio/wav"))
+    fig = plot_cosine_scores(scores, result.member if result else None, threshold)
+    st.pyplot(fig)
+    plt.close(fig)
+
+    col_wave, col_mel = st.columns(2)
+    with col_wave:
+        fig = plot_waveform(cleaned, SAMPLE_RATE)
+        st.pyplot(fig)
+        plt.close(fig)
+    with col_mel:
+        fig = plot_melspectrogram(cleaned, SAMPLE_RATE)
+        st.pyplot(fig)
+        plt.close(fig)
+
+    if result is not None and result.n_segments > 1:
+        with st.expander("Per-segment cosine similarity"):
+            st.dataframe(pd.DataFrame({"Segment": np.arange(1, result.n_segments + 1),
+                                       "Cosine similarity": np.round(result.per_segment, 4)}),
+                         hide_index=True, use_container_width=True)
+
+
+def page_verify() -> None:
+    st.title("🔐 Enroll & Verify (ECAPA)")
+    st.write("Speaker **verification** exactly as the VoiceDoor uses it: each member gets an "
+             "ECAPA voiceprint, and a new recording is accepted when its **cosine similarity** "
+             "to that voiceprint reaches the threshold. Use this page to test and calibrate the door.")
+    show_flash()
+
+    if not ecapa_available():
+        st.error("The ECAPA encoder is not available (torch / speechbrain missing). "
+                 "Install the requirements first.")
+        return
+    store = load_enrollment_store()
+    if store is None:
+        return
+
+    render_enrollment_section(store)
+    st.divider()
+
+    st.subheader("2 · Test a recording")
+    if not store.members:
+        st.info("Enroll at least one member above to test recordings.")
+        return
+
+    col1, col2 = st.columns([2, 2])
+    mode = col1.radio("Mode", ["Verify a claimed member (like the door)", "Identify (score all)"],
+                      key="verify_mode")
+    claimed = None
+    if mode.startswith("Verify"):
+        claimed = col1.selectbox("Claimed member", store.members, key="verify_member")
+    threshold = col2.slider("Cosine threshold", VERIFY_THRESHOLD_MIN, VERIFY_THRESHOLD_MAX,
+                            float(DEFAULT_VERIFY_THRESHOLD), 0.01, key="verify_threshold",
+                            help="Same default and limits as the API server. Higher = stricter.")
+
+    source = st.radio("Input", ["🎤 Record", "📁 Upload"], horizontal=True, key="verify_source")
+    if source == "🎤 Record":
+        audio_file = st.audio_input("Record the voice to test", key="verify_rec")
+        suffix = ".wav"
+    else:
+        audio_file = st.file_uploader("Upload an audio file", type=UPLOAD_TYPES, key="verify_up")
+        suffix = file_suffix(audio_file.name if audio_file else None)
+
+    if not st.button("🔐 Check voice", type="primary", disabled=audio_file is None):
+        return
+    if suffix not in SUPPORTED_EXTENSIONS:
+        st.error(f"Unsupported format '{suffix}'.")
+        return
+
+    audio_bytes = audio_file.getvalue()
+    tmp_path = write_temp_file(audio_bytes, suffix)
+    try:
+        with st.spinner("Extracting ECAPA embedding..."):
+            # Same preprocessing as the door's /verify: whole utterance, noise reduction on.
+            cleaned, segments = preprocess_file(tmp_path, noise_reduction=True,
+                                                segment_seconds=UTTERANCE_MAX_SECONDS)
+            X = extract(segments)
+            result = store.verify_segments(X, claimed, threshold) if claimed else None
+            scores = store.identify_segments(X)
+    except (AudioProcessingError, NotEnrolledError) as exc:
+        st.error(f"Could not verify this audio: {exc}")
+        return
+    except EmbeddingUnavailableError as exc:
+        st.error(f"ECAPA encoder unavailable: {exc}")
+        return
+    except Exception as exc:
+        st.error("Verification failed unexpectedly.")
+        st.exception(exc)
+        return
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    st.divider()
+    render_verification(result, scores, threshold, cleaned, audio_bytes, suffix)
+
+
+# ---------------------------------------------------------------------------
 # Page: Dataset
 # ---------------------------------------------------------------------------
 def page_dataset() -> None:
@@ -678,6 +936,7 @@ PAGES = {
     "🎙️ Register Member": page_register,
     "🧠 Train Model": page_train,
     "🔍 Identify Voice": page_identify,
+    "🔐 Enroll & Verify (ECAPA)": page_verify,
     "📊 Dataset": page_dataset,
 }
 
@@ -700,6 +959,11 @@ def main() -> None:
         st.sidebar.success(f"Model ready: {summary.get('best_model', 'trained')}")
     else:
         st.sidebar.warning("Model not trained")
+    try:
+        voiceprints = len(EnrollmentStore(MODELS_DIR).members)
+    except EnrollmentError:
+        voiceprints = 0
+    st.sidebar.metric("ECAPA voiceprints (door)", voiceprints)
 
     PAGES[page]()
 

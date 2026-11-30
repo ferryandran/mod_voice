@@ -149,6 +149,23 @@ public final class VoiceDoorCommands {
                                 .then(Commands.argument("password", StringArgumentType.greedyString())
                                         .executes(ctx -> applyPasswordChange(ctx.getSource(), StringArgumentType.getString(ctx, "password"))))))
 
+                .then(Commands.literal("passphrase")
+                        .requires(src -> src.hasPermission(OP_LEVEL))
+                        .executes(VoiceDoorCommands::cmdPassphraseStatus)
+                        .then(Commands.literal("status")
+                                .executes(VoiceDoorCommands::cmdPassphraseStatus))
+                        .then(Commands.literal("on")
+                                .executes(ctx -> applyPassphraseChange(ctx.getSource(), true)))
+                        .then(Commands.literal("enable")
+                                .executes(ctx -> applyPassphraseChange(ctx.getSource(), true)))
+                        .then(Commands.literal("off")
+                                .executes(ctx -> applyPassphraseChange(ctx.getSource(), false)))
+                        .then(Commands.literal("disable")
+                                .executes(ctx -> applyPassphraseChange(ctx.getSource(), false)))
+                        .then(Commands.literal("toggle")
+                                .executes(ctx -> applyPassphraseChange(ctx.getSource(),
+                                        !VoiceDoorConfig.requirePassphrase()))))
+
                 .then(Commands.literal("registerfile")
                         .requires(src -> src.hasPermission(OP_LEVEL))
                         .then(Commands.argument("member", StringArgumentType.word())
@@ -569,7 +586,7 @@ public final class VoiceDoorCommands {
     private static int cmdPasswordOn(CommandContext<CommandSourceStack> ctx, String password) {
         String trimmed = password.trim();
         if (trimmed.isEmpty()) {
-            trimmed = "kopdes jaya jaya jaya";
+            trimmed = VoiceDoorConfig.DEFAULT_PASSWORD;
         }
         return applyPasswordChange(ctx.getSource(), trimmed);
     }
@@ -578,7 +595,7 @@ public final class VoiceDoorCommands {
         if (VoiceDoorConfig.hasPassword()) {
             return applyPasswordChange(ctx.getSource(), "");
         } else {
-            return applyPasswordChange(ctx.getSource(), "kopdes jaya jaya jaya");
+            return applyPasswordChange(ctx.getSource(), VoiceDoorConfig.DEFAULT_PASSWORD);
         }
     }
 
@@ -589,13 +606,20 @@ public final class VoiceDoorCommands {
             trimmed = "";
         } else if (trimmed.equalsIgnoreCase("on") || trimmed.equalsIgnoreCase("enable") ||
                    trimmed.equalsIgnoreCase("true")) {
-            trimmed = "kopdes jaya jaya jaya";
+            trimmed = VoiceDoorConfig.DEFAULT_PASSWORD;
         }
         return applyPasswordChange(ctx.getSource(), trimmed);
     }
 
     private static int applyPasswordChange(CommandSourceStack source, String password) {
-        String trimmed = password.trim();
+        String trimmed = VoiceDoorConfig.normalizePassword(password);
+        if (trimmed == null) {
+            source.sendFailure(Component.literal(
+                    "[VoiceDoor] Password harus berupa angka saja (maksimal " +
+                    VoiceDoorConfig.MAX_PASSWORD_DIGITS + " digit), misal: /voicedoor setpassword " +
+                    VoiceDoorConfig.DEFAULT_PASSWORD));
+            return 0;
+        }
 
         // Simpan ke config lokal
         VoiceDoorConfig.setDoorPassword(trimmed);
@@ -628,6 +652,58 @@ public final class VoiceDoorCommands {
         if (!queued) {
             source.sendSuccess(() -> Component.literal(
                     "[VoiceDoor] Password tersimpan di config. Sinkronisasi ke API server ditunda (server sibuk).")
+                    .withStyle(ChatFormatting.YELLOW), false);
+        }
+        return 1;
+    }
+
+    // -----------------------------------------------------------------------
+    // /voicedoor passphrase <on|off|toggle|status>
+    // -----------------------------------------------------------------------
+    private static int cmdPassphraseStatus(CommandContext<CommandSourceStack> ctx) {
+        CommandSourceStack source = ctx.getSource();
+        boolean enabled = VoiceDoorConfig.requirePassphrase();
+        source.sendSuccess(() -> Component.literal("[VoiceDoor] Status Passphrase Angka: ")
+                .append(enabled
+                        ? Component.literal("AKTIF (ON)").withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD)
+                        : Component.literal("NONAKTIF (OFF)").withStyle(ChatFormatting.RED, ChatFormatting.BOLD))
+                .append(Component.literal(enabled
+                        ? " - Pemain harus mengucapkan angka acak yang muncul setiap percobaan."
+                        : " - Tidak ada angka acak yang diminta.").withStyle(ChatFormatting.GRAY)),
+                false);
+        source.sendSuccess(() -> Component.literal(enabled
+                        ? "  Untuk mematikan: /voicedoor passphrase off"
+                        : "  Untuk mengaktifkan: /voicedoor passphrase on")
+                .withStyle(ChatFormatting.DARK_GRAY), false);
+        return 1;
+    }
+
+    private static int applyPassphraseChange(CommandSourceStack source, boolean enabled) {
+        VoiceDoorConfig.setRequirePassphrase(enabled);
+
+        source.sendSuccess(() -> Component.literal(enabled
+                        ? "[VoiceDoor] Passphrase angka diaktifkan (ON). Setiap percobaan, pemain " +
+                          "diminta mengucapkan angka acak (butuh internet di server API)."
+                        : "[VoiceDoor] Passphrase angka dinonaktifkan (OFF).")
+                .withStyle(enabled ? ChatFormatting.GREEN : ChatFormatting.YELLOW), true);
+
+        boolean queued = VoiceApiClient.tryPostJsonAsync("/passphrase",
+                VoiceApiClient.jsonObject("enabled", enabled),
+                response -> {
+                    Component message = response.isSuccess()
+                            ? Component.literal("[VoiceDoor] Passphrase tersinkronisasi ke API server.")
+                                .withStyle(ChatFormatting.GREEN)
+                            : Component.literal("[VoiceDoor] Gagal sinkronisasi passphrase ke API server: " +
+                                    response.errorMessage()).withStyle(ChatFormatting.YELLOW);
+                    if (source.getServer() != null) {
+                        source.getServer().execute(() -> source.sendSuccess(() -> message, false));
+                    }
+                });
+
+        if (!queued) {
+            source.sendSuccess(() -> Component.literal(
+                    "[VoiceDoor] Setelan passphrase tersimpan di config. Sinkronisasi ke API server " +
+                    "ditunda (server sibuk) - akan dikirim ulang saat server Minecraft start.")
                     .withStyle(ChatFormatting.YELLOW), false);
         }
         return 1;
@@ -809,6 +885,7 @@ public final class VoiceDoorCommands {
                     "message.voicedoor.help_registerfile",
                     "message.voicedoor.help_password",
                     "message.voicedoor.help_setpassword",
+                    "message.voicedoor.help_passphrase",
             }) {
                 source.sendSuccess(() -> Component.translatable(key), false);
             }

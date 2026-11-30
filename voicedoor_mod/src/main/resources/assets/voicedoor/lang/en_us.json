@@ -105,6 +105,7 @@
   "message.voicedoor.help_enroll": "/voicedoor enroll <member> - rebuild a voiceprint from stored samples",
   "message.voicedoor.help_reload": "/voicedoor reload - show the effective configuration",
   "message.voicedoor.help_registerfile": "/voicedoor registerfile <member> [folder] - register pre-recorded audio files (.ogg/.wav/.mp3/.flac) from dataset without re-recording (default folder: voice/data/raw/<member>/)",
-  "message.voicedoor.help_password": "/voicedoor password <on|off|status|toggle> [word] - enable/disable/check voice password",
-  "message.voicedoor.help_setpassword": "/voicedoor setpassword <password> - set voice password to speak (default: 'kopdes jaya jaya jaya')"
+  "message.voicedoor.help_password": "/voicedoor password <on|off|status|toggle> [number] - enable/disable/check numeric voice password",
+  "message.voicedoor.help_setpassword": "/voicedoor setpassword <number> - set the numeric voice password, checked exactly (default: '21072025')",
+  "message.voicedoor.help_passphrase": "/voicedoor passphrase <on|off|status|toggle> - require a random spoken number (e.g. '4 7 2 9') on every attempt (default: off)"
 }

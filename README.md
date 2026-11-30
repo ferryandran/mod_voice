@@ -1,6 +1,14 @@
-# VoiceDoor
+# 🎙️ VoiceDoor
 
 Pintu Minecraft yang hanya terbuka setelah suara pemiliknya diverifikasi.
+
+| | |
+|---|---|
+| Mod | Forge **1.20.1** (47.3+), versi 1.0.0 (`mod_id`: `voicedoor`) |
+| Mod wajib | [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) 2.5.0+, [Macaw's Doors](https://www.curseforge.com/minecraft/mc-mods/macaws-doors) |
+| Server suara | Python **3.10–3.13** (ECAPA-TDNN via SpeechBrain) |
+| Sisi | mod di server + client; server suara di mesin yang bisa dijangkau server Minecraft |
+| Lisensi | MIT |
 
 Repositori ini berisi **dua komponen yang harus berjalan bersamaan**:
 
@@ -103,10 +111,11 @@ Di dalam game, sebagai operator:
 
 ---
 
-## Pemakaian
+## Cara main (pemakaian)
 
 ```
-1. Pasang blok VoiceDoor (craft: 3 besi + 2 emas + 1 redstone).
+1. Pasang blok Pintu Suara / VoiceDoor (craft: 3 besi + 2 emas + 1 redstone),
+   ambil dari tab creative VoiceDoor, atau klaim pintu garasi Macaw's (lihat di bawah).
 
 2. Arahkan pandangan ke pintu, lalu:
    /voicedoor register
@@ -117,19 +126,55 @@ Di dalam game, sebagai operator:
 3. Klik pintu. Bicaralah saat diminta. Pintu terbuka kalau suaranya cocok.
 ```
 
+### Pintu garasi Macaw's
+
+Pintu garasi dari **Macaw's Doors** juga bisa dilindungi suara: arahkan pandangan ke pintu
+garasinya lalu `/voicedoor claim [member]`. Setelah diklaim, klik pada pintu garasi itu
+memicu verifikasi suara yang sama seperti blok VoiceDoor. `/voicedoor unclaim` melepas
+proteksinya sehingga pintu kembali jadi pintu biasa.
+
+### Banyak suara untuk satu pintu
+
+Satu pintu bisa menerima lebih dari satu profil suara (misalnya seluruh anggota keluarga):
+`/voicedoor addvoice Budi,Ani,Sari` menambahkan profil yang sudah terdaftar di server suara,
+dan `/voicedoor removevoice <member>` menghapusnya.
+
+### Blok dekorasi: Papan Logo Kopdes
+
+Blok `voicedoor:kopdes_logo` (craft: 8 stone + 1 paper) dipasang di dinding dan menggambar
+panel logo 5×5 blok yang rata dengan permukaan dinding.
+
 ### Command
 
 | Command | Keterangan |
 |---|---|
 | `/voicedoor register [nama]` | Rekam sample suara untuk pintu yang dilihat |
+| `/voicedoor claim [member]` | Klaim pintu yang dilihat (termasuk pintu garasi Macaw's) |
+| `/voicedoor unclaim` | Hapus proteksi VoiceDoor dan jadikan pintu manual biasa |
+| `/voicedoor addvoice <member[,member...]>` | Tambah profil suara yang boleh membuka pintu itu |
+| `/voicedoor removevoice <member>` | Hapus satu profil suara dari pintu itu |
 | `/voicedoor info` | Detail pintu itu (pemilik, ambang, status) |
 | `/voicedoor status` | Cek koneksi dan kondisi server suara |
 | `/voicedoor allow <pemain>` | Izinkan pemain lain memakai pintumu |
-| `/voicedoor password <on/off/status/toggle>` | Hidupkan, matikan, atau periksa status kata sandi suara |
-| `/voicedoor setpassword <kata>` | Ganti kata sandi suara (default: `kopdes jaya jaya jaya`) |
+| `/voicedoor deny <pemain>` | Cabut izin itu |
 | `/voicedoor help` | Daftar lengkap |
 
-Khusus operator: `password`, `setpassword`, `settoken`, `setapi`, `setthreshold`, `setowner`, `clearowner`, `enroll`, `reload`, `registerfile`.
+`claim`, `unclaim`, `addvoice`, dan `removevoice` hanya bisa dipakai pemilik pintu (atau OP).
+
+Khusus operator:
+
+| Command | Keterangan |
+|---|---|
+| `/voicedoor settoken <token>` | Atur token API |
+| `/voicedoor setapi <url>` | Arahkan mod ke server API lain |
+| `/voicedoor setthreshold <0.35–0.95>` | Seketat apa verifikasinya |
+| `/voicedoor setowner <pemain>` / `clearowner` | Pindahkan / hapus pemilik pintu |
+| `/voicedoor enroll <member>` | Bangun ulang voiceprint dari sample tersimpan |
+| `/voicedoor registerfile <member> [folder]` | Daftarkan file audio dari dataset tanpa rekam ulang (default `voice/data/raw/<member>/`) |
+| `/voicedoor password <on\|off\|status\|toggle>` | Hidupkan/matikan/cek password angka |
+| `/voicedoor setpassword <angka>` | Ganti password angka, dicek persis 100% (default: `21072025`; `1 2 3 4 5` = `12345`) |
+| `/voicedoor passphrase <on\|off\|status\|toggle>` | Hidupkan/matikan passphrase angka acak (default: mati) |
+| `/voicedoor reload` | Tampilkan konfigurasi yang berlaku |
 
 ### Konfigurasi
 
@@ -146,7 +191,7 @@ Yang **sudah** ditangani:
 - **Deteksi replay.** Rekaman yang sudah pernah dipakai untuk membuka pintu ditolak kalau dikirim ulang.
 - **Ambang tidak bisa dilemahkan client.** Server hanya menerima permintaan ambang yang **lebih ketat** dari setelannya sendiri.
 - **Rate limiting.** 12 percobaan per menit per member, untuk menahan brute force.
-- **Passphrase acak (opsional).** Jalankan server dengan `--require-passphrase`: pemain harus mengucapkan frasa acak yang berbeda setiap percobaan, diverifikasi lewat speech-to-text. Ini yang benar-benar mematikan serangan replay — tapi butuh internet.
+- **Passphrase angka acak (opsional, default mati).** Aktifkan dengan `/voicedoor passphrase on`: setiap percobaan pemain diminta mengucapkan 4 angka acak (misal `4 7 2 9`), diverifikasi lewat speech-to-text. Ini yang benar-benar mematikan serangan replay — tapi butuh internet.
 
 Yang **tidak** dilindungi, dan sebaiknya kamu sadari:
 
@@ -229,11 +274,12 @@ mod_voice/
 │   └── src/main/java/com/voicedoor/
 │       ├── VoiceDoorMod.java       Entry point, tick sesi
 │       ├── api/                    Klien HTTP ke Python API
-│       ├── block/                  Blok pintu dua bagian
+│       ├── block/                  Blok pintu dua bagian + Papan Logo Kopdes
 │       ├── blockentity/            State pemilik + alur verifikasi
-│       ├── client/                 Indikator di layar
+│       ├── client/                 Layar rekam/daftar suara, indikator, render logo
 │       ├── command/                /voicedoor
 │       ├── config/                 voicedoor-server.toml
+│       ├── garage/                 Proteksi suara untuk pintu garasi Macaw's (claim/unclaim)
 │       ├── item/                   Item blok + tab creative
 │       ├── network/                Paket status ke client
 │       └── voice/                  Integrasi Simple Voice Chat, penulis WAV

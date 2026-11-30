@@ -21,12 +21,15 @@ Endpoint (semua kecuali /health butuh header X-VoiceDoor-Token):
   POST /train           - latih classifier closed-set (hanya untuk UI Streamlit)
   GET  /password        - status password (aktif/tidak, panjang) - isinya tidak dikirim
   POST /password        - ubah password untuk verifikasi (disimpan ke models/door_settings.json)
+  GET  /passphrase      - status passphrase angka acak (aktif/tidak)
+  POST /passphrase      - hidupkan/matikan passphrase angka acak (default: mati)
 
 Cara menjalankan:
     python voice_api_server.py                      # 127.0.0.1:5000, token dibuat otomatis
     python voice_api_server.py --host 0.0.0.0       # bisa diakses dari jaringan
-    python voice_api_server.py --require-passphrase  # anti-replay kuat (butuh internet)
-    python voice_api_server.py --password "kata sandi"  # atur password kustom
+    python voice_api_server.py --require-passphrase  # paksa passphrase angka ON (butuh internet)
+    python voice_api_server.py --no-require-passphrase  # paksa passphrase OFF
+    python voice_api_server.py --password 21072025     # atur password angka kustom
     python voice_api_server.py --no-auth            # HANYA untuk tes lokal
 
 Token disimpan di `.api_token` (sudah di-gitignore) dan dicetak saat start. Isikan
@@ -70,9 +73,13 @@ except ImportError:
 import numpy as np
 
 from src.challenge import (
+    MAX_PASSWORD_DIGITS,
+    PASSPHRASE_DIGIT_COUNT,
     ChallengeError,
     ChallengeManager,
     ReplayDetectedError,
+    check_spoken_numbers,
+    normalize_password,
 )
 from src.embeddings import EmbeddingUnavailableError, extract
 from src.predict import (
@@ -132,15 +139,15 @@ _verify_threshold = DEFAULT_VERIFY_THRESHOLD
 _transcribe_language = "id-ID"
 _require_challenge = True
 
-# Password: kata sandi yang harus diucapkan pemain selain verifikasi suara.
-# Kosong berarti tanpa password. Default: "kopdes jaya jaya jaya".
-DEFAULT_PASSWORD = "kopdes jaya jaya jaya"
-PASSWORD_MATCH_RATIO = 0.6  # minimal 60% kata harus cocok
+# Password: angka yang harus diucapkan pemain selain verifikasi suara, dicek persis 100%.
+# Disimpan sebagai digit saja ("1 2 3 4 5" -> "12345"). Kosong berarti tanpa password.
+DEFAULT_PASSWORD = "21072025"
 # Disimpan ke disk supaya restart server tidak diam-diam mengembalikan password ke default
 # (mod mengira password OFF, server tetap memintanya). models/ sudah di-gitignore.
 PASSWORD_FILE = MODELS_DIR / "door_settings.json"
 _door_password: str = DEFAULT_PASSWORD
 _password_lock = Lock()
+_settings_file_lock = Lock()  # serialisasi baca-ubah-tulis door_settings.json
 
 # Classifier closed-set: dipakai UI Streamlit, tidak dipakai pintu.
 _predictor: VoicePredictor | None = None
@@ -199,26 +206,62 @@ def require_token(view):
     return wrapper
 
 
-def load_password() -> str | None:
-    """Password tersimpan, atau None kalau belum pernah diset lewat /password."""
+def _load_settings() -> dict:
+    """Isi door_settings.json, atau {} kalau belum ada / rusak."""
     try:
         data = json.loads(PASSWORD_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_setting(key: str, value) -> None:
+    """Ubah satu kunci di door_settings.json secara atomik, kunci lain tetap.
+
+    Password dan passphrase berbagi file ini; menulis ulang seluruh file dengan satu
+    kunci saja akan diam-diam menghapus setelan yang lain.
+    """
+    with _settings_file_lock:
+        data = _load_settings()
+        data[key] = value
+        PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PASSWORD_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, PASSWORD_FILE)
+        try:
+            os.chmod(PASSWORD_FILE, 0o600)
+        except OSError:
+            pass
+
+
+def load_password() -> str | None:
+    """Password tersimpan, atau None kalau belum pernah diset / bukan angka.
+
+    Password lama berupa kata (misal "kopdes jaya jaya jaya") dianggap belum diset,
+    sehingga server kembali ke DEFAULT_PASSWORD - sama seperti mod yang mereset nilai
+    config yang bukan angka.
+    """
+    value = _load_settings().get("password")
+    if not isinstance(value, str):
         return None
-    value = data.get("password") if isinstance(data, dict) else None
-    return value.strip() if isinstance(value, str) else None
+    normalized = normalize_password(value)
+    if normalized is None:
+        logger.warning("Password tersimpan bukan angka - diganti default '%s'.", DEFAULT_PASSWORD)
+    return normalized
 
 
 def save_password(password: str) -> None:
-    """Simpan password secara atomik (tulis file sementara lalu rename)."""
-    PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = PASSWORD_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"password": password}), encoding="utf-8")
-    os.replace(tmp, PASSWORD_FILE)
-    try:
-        os.chmod(PASSWORD_FILE, 0o600)
-    except OSError:
-        pass
+    _save_setting("password", password)
+
+
+def load_passphrase_enabled() -> bool | None:
+    """Setelan passphrase tersimpan, atau None kalau belum pernah diset."""
+    value = _load_settings().get("require_passphrase")
+    return value if isinstance(value, bool) else None
+
+
+def save_passphrase_enabled(enabled: bool) -> None:
+    _save_setting("require_passphrase", bool(enabled))
 
 
 def password_info(password: str) -> dict:
@@ -441,18 +484,20 @@ def get_password():
 @app.route("/password", methods=["POST"])
 @require_token
 def set_password():
-    """Ubah password.
+    """Ubah password (angka).
 
-    Request: JSON { "password": "kata baru" }
+    Request: JSON { "password": "12345" }   ("1 2 3 4 5" juga boleh)
              Kirim password kosong untuk menonaktifkan.
     """
     body = request.get_json(silent=True) or {}
     raw = request.form.get("password")
     if raw is None:
         raw = body.get("password", "")
-    if not isinstance(raw, str):
-        return error("Parameter 'password' harus berupa teks.")
-    new_password = raw.strip()
+    if not isinstance(raw, (str, int)) or isinstance(raw, bool):
+        return error("Parameter 'password' harus berupa angka.")
+    new_password = normalize_password(str(raw))
+    if new_password is None:
+        return error(f"Password harus berupa angka saja (maksimal {MAX_PASSWORD_DIGITS} digit).")
     global _door_password
     with _password_lock:
         try:
@@ -466,6 +511,62 @@ def set_password():
         "success": True,
         **password_info(new_password),
         "message": "Password diperbarui." if new_password else "Password dinonaktifkan.",
+    })
+
+
+def _parse_bool(raw) -> bool | None:
+    """Terima true/false, 1/0, on/off, yes/no. None kalau tidak dikenali."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in ("true", "1", "on", "yes", "enable", "enabled"):
+            return True
+        if value in ("false", "0", "off", "no", "disable", "disabled"):
+            return False
+    return None
+
+
+@app.route("/passphrase", methods=["GET"])
+@require_token
+def get_passphrase():
+    """Status passphrase angka acak."""
+    return jsonify({
+        "success": True,
+        "require_passphrase": _challenges.require_passphrase,
+        "digits": PASSPHRASE_DIGIT_COUNT,
+    })
+
+
+@app.route("/passphrase", methods=["POST"])
+@require_token
+def set_passphrase():
+    """Hidupkan/matikan passphrase angka acak.
+
+    Request: JSON { "enabled": true|false }
+    Challenge yang sudah terbit tetap memakai setelan saat diterbitkan.
+    """
+    body = request.get_json(silent=True) or {}
+    raw = request.form.get("enabled")
+    if raw is None:
+        raw = body.get("enabled")
+    enabled = _parse_bool(raw)
+    if enabled is None:
+        return error("Parameter 'enabled' harus true atau false.")
+    try:
+        save_passphrase_enabled(enabled)
+    except OSError as exc:
+        logger.exception("Gagal menyimpan setelan passphrase")
+        return error(f"Gagal menyimpan setelan passphrase: {exc}", 500)
+    _challenges.require_passphrase = enabled
+    logger.info("Passphrase angka %s.", "diaktifkan" if enabled else "dinonaktifkan")
+    return jsonify({
+        "success": True,
+        "require_passphrase": enabled,
+        "digits": PASSPHRASE_DIGIT_COUNT,
+        "message": "Passphrase angka diaktifkan." if enabled else "Passphrase angka dinonaktifkan.",
     })
 
 
@@ -611,58 +712,46 @@ def verify():
     payload = result.as_dict()
     payload["success"] = True
 
-    # -- passphrase (opsional, butuh internet) -----------------------------
+    # -- password + passphrase angka (cek persis 100%, butuh internet) -----
     accepted = result.accepted
-    if accepted and taken is not None and taken.words:
-        transcript = _transcribe_bytes(y, taken.language)
-        if transcript is None:
-            logger.warning("Passphrase diminta tapi transkripsi tidak tersedia - tolak demi aman.")
-            payload["passphrase_ok"] = False
-            payload["transcript"] = None
-            payload["error"] = ("Frasa tidak bisa diverifikasi (transkripsi tidak tersedia). "
-                                "Pastikan server punya koneksi internet.")
-            accepted = False
-        else:
-            ok, ratio = _challenges.passphrase_matches(taken, transcript)
-            payload["passphrase_ok"] = ok
-            payload["passphrase_ratio"] = round(ratio, 3)
-            payload["transcript"] = transcript
-            payload["expected_phrase"] = taken.phrase
-            if not ok:
-                payload["error"] = f"Frasa tidak cocok. Diminta: '{taken.phrase}'."
-                accepted = False
-
-    # -- password door (selalu aktif kalau _door_password diset) -----------
-    with _password_lock:
-        current_password = _door_password
-
-    # Detail speaker untuk GUI: apakah suara cocok?
     voice_ok = result.accepted
     payload["voice_ok"] = voice_ok
     payload["detected_speaker"] = result.member if voice_ok else "Unknown Voice"
 
-    # Selalu transkripsikan apa yang diucapkan agar selalu bisa ditampilkan di GUI dan chat
-    transcript = payload.get("transcript")
-    if transcript is None:
-        transcript = _transcribe_bytes(y, _transcribe_language)
+    with _password_lock:
+        current_password = _door_password
+    passphrase = "".join(taken.words) if taken is not None and taken.words else ""
+
+    # Selalu transkripsikan supaya apa yang terdengar bisa ditampilkan di GUI dan chat.
+    transcript = _transcribe_bytes(y, taken.language if taken is not None else _transcribe_language)
     payload["transcript"] = transcript if transcript is not None else ""
 
-    if current_password:
+    if current_password or passphrase:
         if transcript is None or not transcript.strip():
-            logger.warning("Password diset tapi transkripsi tidak tersedia - tolak demi aman.")
-            payload["password_ok"] = False
-            if not payload.get("error"):
-                payload["error"] = ("Password tidak bisa diverifikasi (transkripsi tidak tersedia). "
-                                    "Pastikan server punya koneksi internet.")
+            logger.warning("Password/passphrase aktif tapi transkripsi tidak tersedia - tolak demi aman.")
+            payload["password_ok"] = not current_password
+            if passphrase:
+                payload["passphrase_ok"] = False
+            payload["error"] = ("Angka tidak bisa diverifikasi (transkripsi tidak tersedia). "
+                                "Pastikan server punya koneksi internet.")
             accepted = False
         else:
-            ok, ratio = _password_matches(current_password, transcript)
-            payload["password_ok"] = ok
-            payload["password_ratio"] = round(ratio, 3)
-            if not ok:
-                if not payload.get("error"):
-                    payload["error"] = "Password tidak cocok."
+            check = check_spoken_numbers(transcript, current_password, passphrase)
+            payload["password_ok"] = check.password_ok
+            if passphrase:
+                payload["passphrase_ok"] = check.passphrase_ok
+                payload["expected_phrase"] = taken.phrase
+            payload["heard_digits"] = check.heard
+            if not check.accepted:
                 accepted = False
+                if not check.password_ok and not (passphrase and not check.passphrase_ok):
+                    payload["error"] = "Password salah."
+                elif passphrase and not check.passphrase_ok and check.password_ok:
+                    payload["error"] = f"Angka passphrase salah. Diminta: '{taken.phrase}'."
+                elif not check.password_ok:
+                    payload["error"] = "Password dan angka passphrase salah."
+                else:
+                    payload["error"] = "Ada angka tambahan atau urutan salah."
     else:
         payload["password_ok"] = True  # tidak ada password = selalu lolos
 
@@ -681,30 +770,6 @@ def verify():
         result.similarity, threshold, result.n_segments,
     )
     return jsonify(payload)
-
-
-def _normalize_words(text: str) -> list[str]:
-    """Lowercase, strip aksen dan tanda baca, pisah menjadi kata-kata."""
-    import unicodedata
-    decomposed = unicodedata.normalize("NFKD", text.lower())
-    stripped = "".join(c for c in decomposed if not unicodedata.combining(c))
-    return [w for w in re.split(r"[^a-z0-9]+", stripped) if w]
-
-
-def _password_matches(password: str, transcript: str) -> tuple[bool, float]:
-    """Cek apakah transcript mengandung kata-kata dari password.
-
-    Returns (passed, ratio). Pencocokan bag-of-words, bukan exact string.
-    """
-    if not password.strip():
-        return True, 1.0
-    expected = _normalize_words(password)
-    if not expected:
-        return True, 1.0
-    spoken = set(_normalize_words(transcript))
-    hits = sum(1 for w in expected if w in spoken)
-    ratio = hits / len(expected)
-    return ratio >= PASSWORD_MATCH_RATIO, ratio
 
 
 def _transcribe_bytes(y: np.ndarray, language: str) -> str | None:
@@ -915,10 +980,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=5000, help="Port (default 5000)")
     p.add_argument("--threshold", type=float, default=DEFAULT_VERIFY_THRESHOLD,
                    help=f"Ambang cosine similarity (default {DEFAULT_VERIFY_THRESHOLD})")
-    p.add_argument("--require-passphrase", action="store_true",
-                   help="Wajibkan pemain mengucapkan frasa acak (anti-replay kuat, butuh internet)")
+    p.add_argument("--require-passphrase", action=argparse.BooleanOptionalAction, default=None,
+                   help="Paksa passphrase angka acak ON (--require-passphrase) atau OFF "
+                        "(--no-require-passphrase). Tanpa opsi ini dipakai setelan tersimpan "
+                        "terakhir (diatur lewat /voicedoor passphrase), default OFF. Butuh internet.")
     p.add_argument("--password", default=None,
-                   help=f"Password yang harus diucapkan. Tanpa opsi ini dipakai password "
+                   help=f"Password angka yang harus diucapkan (dicek persis). Tanpa opsi ini dipakai password "
                         f"tersimpan terakhir, atau '{DEFAULT_PASSWORD}' kalau belum pernah diset. "
                         f"Kosongkan dengan --password '' untuk menonaktifkan.")
     p.add_argument("--language", default="id-ID",
@@ -942,12 +1009,21 @@ def main(argv: list[str] | None = None) -> int:
     _require_challenge = not args.no_challenge
     _transcribe_language = args.language
     if args.password is not None:
-        _door_password = args.password.strip()
+        normalized = normalize_password(args.password)
+        if normalized is None:
+            logger.error("--password harus berupa angka saja (maksimal %d digit), misal --password 12345.",
+                         MAX_PASSWORD_DIGITS)
+            return 2
+        _door_password = normalized
         save_password(_door_password)
     else:
         stored = load_password()
         _door_password = DEFAULT_PASSWORD if stored is None else stored
-    _challenges.require_passphrase = args.require_passphrase
+    if args.require_passphrase is not None:
+        _challenges.require_passphrase = args.require_passphrase
+        save_passphrase_enabled(args.require_passphrase)
+    else:
+        _challenges.require_passphrase = bool(load_passphrase_enabled())  # None -> OFF
     _challenges.language = args.language
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -963,7 +1039,8 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("Bind            : %s:%d", args.host, args.port)
     logger.info("Threshold       : %.2f (client hanya boleh minta lebih ketat)", _verify_threshold)
     logger.info("Challenge       : %s", "wajib" if _require_challenge else "DIMATIKAN")
-    logger.info("Passphrase      : %s", "wajib" if args.require_passphrase else "tidak")
+    logger.info("Passphrase      : %s", f"aktif ({PASSPHRASE_DIGIT_COUNT} angka acak)"
+                if _challenges.require_passphrase else "(tidak aktif)")
     logger.info("Password        : %s", "aktif" if _door_password else "(tidak aktif)")
     logger.info("Member enrolled : %s", ", ".join(store.members) or "(belum ada)")
     logger.info("Data dir        : %s", DATA_DIR)

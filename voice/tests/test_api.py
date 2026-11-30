@@ -32,6 +32,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(api, "_require_challenge", True)
     monkeypatch.setattr(api, "_door_password", "")
     monkeypatch.setattr(api, "PASSWORD_FILE", tmp_path / "door_settings.json")
+    monkeypatch.setattr(api._challenges, "require_passphrase", False)
 
     centroid = np.zeros(ECAPA_DIM, dtype=np.float32)
     centroid[0] = 1.0
@@ -318,8 +319,8 @@ def test_password_endpoint_get_and_set(client):
     assert resp.status_code == 200
     assert resp.get_json()["has_password"] is False
 
-    # POST set new password - the value is never echoed back
-    resp = client.post("/password", headers=auth(), json={"password": "kopdes jaya jaya jaya"})
+    # POST set new password - the value is never echoed back. Spaces are dropped.
+    resp = client.post("/password", headers=auth(), json={"password": "2 1 0 7 2 0 2 5"})
     assert resp.status_code == 200
     assert "password" not in resp.get_json()
     assert resp.get_json()["has_password"] is True
@@ -329,22 +330,33 @@ def test_password_endpoint_get_and_set(client):
     assert resp.status_code == 200
     body = resp.get_json()
     assert body["has_password"] is True
-    assert body["password_length"] == len("kopdes jaya jaya jaya")
-    assert "kopdes" not in resp.get_data(as_text=True)
+    assert body["password_length"] == len("21072025")
+    assert "21072025" not in resp.get_data(as_text=True)
+
+
+def test_password_must_be_numeric(client):
+    resp = client.post("/password", headers=auth(), json={"password": "kopdes jaya"})
+    assert resp.status_code == 400
+    assert api.load_password() is None   # nothing was saved
 
 
 def test_password_survives_restart(client):
     """A restart must not silently bring back the default password."""
     client.post("/password", headers=auth(), json={"password": ""})
     assert api.load_password() == ""
-    client.post("/password", headers=auth(), json={"password": "buka pintu"})
-    assert api.load_password() == "buka pintu"
+    client.post("/password", headers=auth(), json={"password": "12345"})
+    assert api.load_password() == "12345"
+
+
+def test_old_word_password_on_disk_falls_back_to_default(client):
+    api._save_setting("password", "kopdes jaya jaya jaya")
+    assert api.load_password() is None    # main() then uses DEFAULT_PASSWORD
+    assert api.DEFAULT_PASSWORD == "21072025"
 
 
 def test_verify_requires_password_when_configured(client, monkeypatch):
-    monkeypatch.setattr(api, "_door_password", "kopdes jaya")
-    # Mock _transcribe_bytes returning matching text
-    monkeypatch.setattr(api, "_transcribe_bytes", lambda y, lang: "halo kopdes jaya semua")
+    monkeypatch.setattr(api, "_door_password", "21072025")
+    monkeypatch.setattr(api, "_transcribe_bytes", lambda y, lang: "2 1 0 7 2 0 2 5")
 
     cid = get_challenge(client)
     resp = client.post("/verify", headers=auth(), data={
@@ -355,13 +367,13 @@ def test_verify_requires_password_when_configured(client, monkeypatch):
     assert body["accepted"] is True
     assert body["password_ok"] is True
     assert body["voice_ok"] is True
-    assert body["transcript"] == "halo kopdes jaya semua"
+    assert body["transcript"] == "2 1 0 7 2 0 2 5"
 
 
-def test_verify_rejects_when_password_does_not_match(client, monkeypatch):
-    monkeypatch.setattr(api, "_door_password", "kopdes jaya")
-    # Mock _transcribe_bytes returning non-matching text
-    monkeypatch.setattr(api, "_transcribe_bytes", lambda y, lang: "halo selamat pagi")
+@pytest.mark.parametrize("spoken", ["2107202", "210720255", "21072024", "halo selamat pagi"])
+def test_verify_rejects_when_password_is_not_exact(client, monkeypatch, spoken):
+    monkeypatch.setattr(api, "_door_password", "21072025")
+    monkeypatch.setattr(api, "_transcribe_bytes", lambda y, lang: spoken)
 
     cid = get_challenge(client)
     resp = client.post("/verify", headers=auth(), data={
@@ -372,7 +384,98 @@ def test_verify_rejects_when_password_does_not_match(client, monkeypatch):
     assert body["accepted"] is False
     assert body["password_ok"] is False
     assert body["voice_ok"] is True  # voice itself matched, but password didn't
-    assert "Password tidak cocok" in body["error"]
-    # The correct password must never leak to a caller who got it wrong.
-    assert "kopdes" not in resp.get_data(as_text=True)
+    assert "Password salah" in body["error"]
+    # The correct password must never leak - unless the player said it themselves,
+    # in which case it is just their own transcript coming back.
+    if "21072025" not in spoken:
+        assert "21072025" not in resp.get_data(as_text=True)
     assert "expected_password" not in body
+
+
+def test_verify_password_plus_passphrase(client, monkeypatch):
+    monkeypatch.setattr(api, "_door_password", "21072025")
+    client.post("/passphrase", headers=auth(), json={"enabled": True})
+    issued = client.post("/challenge", headers=auth(), json={"member": "Budi"}).get_json()
+    digits = "".join(issued["words"])
+    monkeypatch.setattr(api, "_transcribe_bytes", lambda y, lang: f"21072025 {digits}")
+
+    body = client.post("/verify", headers=auth(), data={
+        "member": "Budi", "challenge_id": issued["challenge_id"], "audio": (Path(__file__), "v.wav")
+    }).get_json()
+    assert body["accepted"] is True
+    assert body["password_ok"] is True and body["passphrase_ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Passphrase angka
+# ---------------------------------------------------------------------------
+def test_passphrase_is_off_by_default(client):
+    resp = client.get("/passphrase", headers=auth())
+    assert resp.status_code == 200
+    assert resp.get_json()["require_passphrase"] is False
+
+    body = client.post("/challenge", headers=auth(), json={"member": "Budi"}).get_json()
+    assert body["require_passphrase"] is False
+    assert body["phrase"] == ""
+
+
+def test_passphrase_toggle_issues_numeric_phrase(client):
+    resp = client.post("/passphrase", headers=auth(), json={"enabled": True})
+    assert resp.status_code == 200
+    assert resp.get_json()["require_passphrase"] is True
+
+    body = client.post("/challenge", headers=auth(), json={"member": "Budi"}).get_json()
+    assert body["require_passphrase"] is True
+    assert body["phrase"].replace(" ", "").isdigit()
+    assert len(body["words"]) == api.PASSPHRASE_DIGIT_COUNT
+
+    client.post("/passphrase", headers=auth(), json={"enabled": False})
+    body = client.post("/challenge", headers=auth(), json={"member": "Budi"}).get_json()
+    assert body["require_passphrase"] is False
+
+
+def test_passphrase_setting_survives_restart_without_touching_password(client):
+    client.post("/password", headers=auth(), json={"password": "12345"})
+    client.post("/passphrase", headers=auth(), json={"enabled": True})
+    assert api.load_passphrase_enabled() is True
+    assert api.load_password() == "12345"   # shared file, other key kept
+    client.post("/passphrase", headers=auth(), json={"enabled": False})
+    assert api.load_passphrase_enabled() is False
+
+
+def test_passphrase_endpoint_rejects_garbage(client):
+    resp = client.post("/passphrase", headers=auth(), json={"enabled": "maybe"})
+    assert resp.status_code == 400
+
+
+def test_passphrase_endpoint_requires_token(client):
+    assert client.post("/passphrase", json={"enabled": True}).status_code == 401
+
+
+def test_verify_checks_spoken_number(client, monkeypatch):
+    client.post("/passphrase", headers=auth(), json={"enabled": True})
+    issued = client.post("/challenge", headers=auth(), json={"member": "Budi"}).get_json()
+    digits = "".join(issued["words"])
+    monkeypatch.setattr(api, "_transcribe_bytes", lambda y, lang: digits)
+
+    resp = client.post("/verify", headers=auth(), data={
+        "member": "Budi", "challenge_id": issued["challenge_id"], "audio": (Path(__file__), "v.wav")
+    })
+    body = resp.get_json()
+    assert body["passphrase_ok"] is True
+    assert body["accepted"] is True
+
+
+def test_verify_rejects_wrong_number(client, monkeypatch):
+    client.post("/passphrase", headers=auth(), json={"enabled": True})
+    issued = client.post("/challenge", headers=auth(), json={"member": "Budi"}).get_json()
+    # Every digit shifted by one: guaranteed to differ in all positions.
+    wrong = " ".join(str((int(d) + 1) % 10) for d in issued["words"])
+    monkeypatch.setattr(api, "_transcribe_bytes", lambda y, lang: wrong)
+
+    resp = client.post("/verify", headers=auth(), data={
+        "member": "Budi", "challenge_id": issued["challenge_id"], "audio": (Path(__file__), "v.wav")
+    })
+    body = resp.get_json()
+    assert body["passphrase_ok"] is False
+    assert body["accepted"] is False

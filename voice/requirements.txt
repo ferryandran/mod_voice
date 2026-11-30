@@ -17,6 +17,9 @@ matplotlib==3.10.1
 streamlit==1.44.1
 SpeechRecognition==3.14.2
 
+# Kalibrasi threshold (calibrate.py) - mencatat hasil FAR/FRR/EER
+mlflow==3.18.0
+
 # ECAPA-TDNN speaker embeddings (the feature extractor). CPU-only wheels are much smaller:
 #   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
 torch==2.14.0

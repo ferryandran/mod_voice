@@ -16,6 +16,7 @@ env/
 # Voice data (personal recordings) - keep folder structure only
 data/raw/*
 !data/raw/.gitkeep
+data/raw_backup*/
 
 # Trained model artifacts - regenerate with `python src/train.py`
 models/*
@@ -34,3 +35,9 @@ pretrained_models/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# MLflow (calibrate.py)
+mlflow.db
+mlruns/
+mlartifacts/
+score_distribution.png

@@ -284,7 +284,7 @@ public class VoiceDoorScreen extends Screen {
             graphics.drawCenteredString(this.font, Component.literal("Tekan Mulai untuk berbicara.")
                     .withStyle(ChatFormatting.WHITE), centerX, statusY, 0xFFE0E0E0);
             if (!password.isEmpty()) {
-                graphics.drawCenteredString(this.font, Component.literal("Ucapkan password lalu tekan Berhenti.")
+                graphics.drawCenteredString(this.font, Component.literal("Ucapkan angka password (persis) lalu tekan Berhenti.")
                         .withStyle(ChatFormatting.GRAY), centerX, statusY + 12, 0xFFA0A0A0);
             }
         }

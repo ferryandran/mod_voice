@@ -15,10 +15,11 @@ Two layers, cheapest first:
    will accept audio. Each challenge is single-use and expires, so audio cannot be
    submitted out of band or reused.
 
-2. **Passphrase** (optional, needs internet for speech-to-text). The challenge carries
-   a short random phrase that the player must actually say. A recording of the owner
-   saying something else fails, so an attacker needs a recording of the owner speaking
-   that exact phrase - and it is random per attempt.
+2. **Passphrase** (optional, off by default, needs internet for speech-to-text). The
+   challenge carries a short random number (e.g. "4 7 2 9") that the player must
+   actually say. A recording of the owner saying something else fails, so an attacker
+   needs a recording of the owner speaking that exact number - and it is random per
+   attempt. It can be switched on/off at runtime (`/voicedoor passphrase on|off`).
 
 Layer 1 also keeps a fingerprint of recently accepted audio, so a byte-identical
 resend is rejected even if it arrives with a fresh challenge.
@@ -50,28 +51,25 @@ REPLAY_MEMORY_SECONDS = 900.0  # 15 minutes
 MAX_CHALLENGES = 512
 MAX_FINGERPRINTS = 4096
 
-# Fraction of challenge words that must appear in the transcript for a pass.
-PASSPHRASE_MATCH_RATIO = 0.6
+# Matching is exact: every digit must be right, in order, with nothing extra.
 
-# Short, phonetically distinct Indonesian words. Digits and near-homophones are avoided
-# because speech-to-text confuses them ("dua"/"tua", "satu"/"sapu").
-PASSPHRASE_WORDS_ID = [
-    "merah", "biru", "hijau", "kuning", "hitam", "putih",
-    "gunung", "sungai", "hutan", "pantai", "langit", "bintang",
-    "kucing", "burung", "gajah", "harimau", "kelinci", "serigala",
-    "meja", "pintu", "jendela", "lampu", "kursi", "tangga",
-    "besar", "kecil", "cepat", "lambat", "tinggi", "rendah",
-]
+# Longest numeric password accepted - it has to fit in one recording.
+MAX_PASSWORD_DIGITS = 16
 
-PASSPHRASE_WORDS_EN = [
-    "red", "blue", "green", "yellow", "black", "white",
-    "mountain", "river", "forest", "island", "thunder", "shadow",
-    "tiger", "rabbit", "falcon", "dolphin", "spider", "dragon",
-    "table", "window", "candle", "mirror", "ladder", "garden",
-    "silver", "golden", "frozen", "hollow", "crimson", "velvet",
-]
+# Number of digits in a passphrase. 4 digits = 10,000 combinations per attempt.
+PASSPHRASE_DIGIT_COUNT = 4
 
-PASSPHRASE_WORD_COUNT = 3
+# Spoken digit words -> digit. Speech-to-text usually returns numerals ("4729" or
+# "4 7 2 9"), but sometimes spells them out, so both languages are accepted no matter
+# which language the server transcribes in.
+DIGIT_WORDS = {
+    # Indonesian
+    "nol": "0", "kosong": "0", "satu": "1", "dua": "2", "tiga": "3", "empat": "4",
+    "lima": "5", "enam": "6", "tujuh": "7", "delapan": "8", "sembilan": "9",
+    # English
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
 
 
 class ChallengeError(Exception):
@@ -91,6 +89,85 @@ def _normalize_words(text: str) -> list[str]:
     decomposed = unicodedata.normalize("NFKD", text.lower())
     stripped = "".join(c for c in decomposed if not unicodedata.combining(c))
     return [w for w in re.split(r"[^a-z0-9]+", stripped) if w]
+
+
+def spoken_digits(text: str) -> str:
+    """Pull the digit sequence out of a transcript.
+
+    "4729", "4 7 2 9", "empat tujuh dua sembilan" and "Four, seven... two nine!" all
+    become "4729". Words that are neither numerals nor digit words are ignored, so
+    filler ("eh", "ya") does not break the sequence. Scale words are skipped the same
+    way, so "empat ribu tujuh ratus dua puluh sembilan" still reads as "4729".
+    """
+    digits: list[str] = []
+    for word in _normalize_words(text):
+        if word.isdigit():
+            digits.append(word)
+        elif word in DIGIT_WORDS:
+            digits.append(DIGIT_WORDS[word])
+    return "".join(digits)
+
+
+def normalize_password(raw: str) -> str | None:
+    """Numeric password -> its digits ("1 2 3 4 5" -> "12345"); "" means off.
+
+    Returns None when the input is not a number (letters, too long), so callers can
+    reject it instead of silently dropping the non-digit part.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if not re.fullmatch(r"[0-9][0-9\s.,-]*", text):
+        return None
+    digits = re.sub(r"[^0-9]", "", text)
+    if not digits or len(digits) > MAX_PASSWORD_DIGITS:
+        return None
+    return digits
+
+
+@dataclass
+class NumberCheck:
+    """Result of checking the spoken digits against the password and/or passphrase."""
+
+    heard: str             # digits pulled from the transcript
+    accepted: bool         # exactly what was required - nothing missing, nothing extra
+    password_ok: bool
+    passphrase_ok: bool
+
+
+def check_spoken_numbers(transcript: str, password: str, passphrase: str) -> NumberCheck:
+    """Exact check of the spoken digits.
+
+    With only one of the two set, the digits heard must equal it exactly
+    ("1 2 3 4 5", "12345" and "satu dua tiga empat lima" are all "12345").
+
+    With both set, the player says both in one recording, in either order:
+    password then passphrase, or passphrase then password. Nothing else may be
+    added - "12345" + "4729" accepts "123454729" or "472912345" and nothing else.
+
+    `password_ok` / `passphrase_ok` say which part was heard (at the start or end of
+    the digits), so the player can be told which one was wrong. They do not mean
+    acceptance on their own: only `accepted` does.
+    """
+    heard = spoken_digits(transcript or "")
+    if password and passphrase:
+        accepted = heard in (password + passphrase, passphrase + password)
+        if accepted:
+            return NumberCheck(heard, True, True, True)
+        if (password + passphrase) in heard or (passphrase + password) in heard:
+            # Both were said correctly, but with extra digits around them. Neither part
+            # is "wrong", so report both as heard; `accepted` stays False.
+            return NumberCheck(heard, False, True, True)
+        pw_ok = heard.startswith(password) or heard.endswith(password)
+        pp_ok = heard.startswith(passphrase) or heard.endswith(passphrase)
+        return NumberCheck(heard, False, pw_ok, pp_ok)
+    if password:
+        ok = heard == password
+        return NumberCheck(heard, ok, ok, True)
+    if passphrase:
+        ok = heard == passphrase
+        return NumberCheck(heard, ok, True, ok)
+    return NumberCheck(heard, True, True, True)
 
 
 def fingerprint(audio_bytes: bytes) -> str:
@@ -163,13 +240,15 @@ class ChallengeManager:
                 del self._fingerprints[key]
 
     # -- issuing -----------------------------------------------------------
-    def issue(self, member: str, word_count: int = PASSPHRASE_WORD_COUNT) -> Challenge:
-        """Create a single-use challenge for `member`."""
+    def issue(self, member: str, digit_count: int = PASSPHRASE_DIGIT_COUNT) -> Challenge:
+        """Create a single-use challenge for `member`.
+
+        With the passphrase on, `words` holds one digit per entry, so `phrase` reads
+        "4 7 2 9" - spaced so the player says the digits one by one.
+        """
         words: list[str] = []
         if self.require_passphrase:
-            pool = PASSPHRASE_WORDS_EN if self.language.lower().startswith("en") else PASSPHRASE_WORDS_ID
-            # sample without replacement so the phrase never repeats a word
-            words = list(secrets.SystemRandom().sample(pool, k=min(word_count, len(pool))))
+            words = [str(secrets.randbelow(10)) for _ in range(max(1, digit_count))]
         now = time.monotonic()
         challenge = Challenge(
             challenge_id=secrets.token_urlsafe(16),
@@ -235,20 +314,11 @@ class ChallengeManager:
             self._prune(now)   # after the insert, so the cap is a real upper bound
 
     # -- passphrase --------------------------------------------------------
-    def passphrase_matches(self, challenge: Challenge, transcript: str) -> tuple[bool, float]:
-        """Check a transcript against a challenge phrase.
-
-        Returns (passed, ratio). Matching is bag-of-words rather than exact string
-        equality: speech-to-text inserts filler, reorders nothing but often drops a
-        word, and demanding a perfect transcript makes the door unusable in practice.
-        """
+    def passphrase_matches(self, challenge: Challenge, transcript: str) -> bool:
+        """True only if the digits heard are exactly the challenge number."""
         if not challenge.words:
-            return True, 1.0
-        spoken = set(_normalize_words(transcript))
-        expected = [w.lower() for w in challenge.words]
-        hits = sum(1 for w in expected if w in spoken)
-        ratio = hits / len(expected)
-        return ratio >= PASSPHRASE_MATCH_RATIO, ratio
+            return True
+        return spoken_digits(transcript) == "".join(challenge.words)
 
     # -- diagnostics -------------------------------------------------------
     def stats(self) -> dict:

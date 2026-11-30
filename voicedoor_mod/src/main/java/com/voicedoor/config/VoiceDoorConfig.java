@@ -91,12 +91,38 @@ public final class VoiceDoorConfig {
         return SERVER.logVerificationDetails.get();
     }
 
+    /** Password default: angka yang harus diucapkan, dicek persis 100%. */
+    public static final String DEFAULT_PASSWORD = "21072025";
+
+    /** Batas panjang password, sama dengan MAX_PASSWORD_DIGITS di server API. */
+    public static final int MAX_PASSWORD_DIGITS = 16;
+
+    /** Password sebagai digit saja ("1 2 3 4 5" -> "12345"); kosong = nonaktif. */
     public static String doorPassword() {
-        return SERVER.doorPassword.get().trim();
+        String normalized = normalizePassword(SERVER.doorPassword.get());
+        return normalized == null ? DEFAULT_PASSWORD : normalized;
+    }
+
+    /**
+     * Ubah input password menjadi digit saja. Spasi, titik, koma, dan strip boleh dipakai
+     * sebagai pemisah ("21-07-2025"). Kembalikan null kalau ada huruf atau terlalu panjang,
+     * supaya pemanggil bisa menolaknya alih-alih diam-diam membuang huruf.
+     */
+    public static String normalizePassword(String raw) {
+        String text = raw == null ? "" : raw.trim();
+        if (text.isEmpty()) return "";
+        if (!text.matches("[0-9][0-9\\s.,-]*")) return null;
+        String digits = text.replaceAll("[^0-9]", "");
+        if (digits.isEmpty() || digits.length() > MAX_PASSWORD_DIGITS) return null;
+        return digits;
     }
 
     public static boolean hasPassword() {
         return !doorPassword().isEmpty();
+    }
+
+    public static boolean requirePassphrase() {
+        return SERVER.requirePassphrase.get();
     }
 
     // -----------------------------------------------------------------------
@@ -117,9 +143,16 @@ public final class VoiceDoorConfig {
         SERVER.threshold.save();
     }
 
+    /** @param password sudah dinormalisasi lewat {@link #normalizePassword(String)} */
     public static void setDoorPassword(String password) {
-        SERVER.doorPassword.set(password == null ? "" : password.trim());
+        String normalized = normalizePassword(password);
+        SERVER.doorPassword.set(normalized == null ? DEFAULT_PASSWORD : normalized);
         SERVER.doorPassword.save();
+    }
+
+    public static void setRequirePassphrase(boolean enabled) {
+        SERVER.requirePassphrase.set(enabled);
+        SERVER.requirePassphrase.save();
     }
 
     private static String stripTrailingSlash(String url) {
@@ -146,6 +179,7 @@ public final class VoiceDoorConfig {
         private final ForgeConfigSpec.IntValue maxConcurrentRequests;
         private final ForgeConfigSpec.BooleanValue logVerificationDetails;
         private final ForgeConfigSpec.ConfigValue<String> doorPassword;
+        private final ForgeConfigSpec.BooleanValue requirePassphrase;
 
         private Server(ForgeConfigSpec.Builder builder) {
             builder.comment("Koneksi ke Python voice API server").push("api");
@@ -199,8 +233,12 @@ public final class VoiceDoorConfig {
                     .define("requireChallenge", true);
 
             recordingSeconds = builder
-                    .comment("Lama merekam suara pemain untuk satu percobaan (detik)")
-                    .defineInRange("recordingSeconds", 4, 1, 15);
+                    .comment(
+                            "Lama merekam suara pemain untuk satu percobaan (detik), untuk pemain",
+                            "tanpa GUI (GUI selalu sampai 20 detik). Harus cukup untuk mengucapkan",
+                            "password angka satu per satu (8 digit default) ditambah 4 angka passphrase."
+                    )
+                    .defineInRange("recordingSeconds", 10, 1, 15);
 
             sessionGraceSeconds = builder
                     .comment(
@@ -229,12 +267,23 @@ public final class VoiceDoorConfig {
 
             doorPassword = builder
                     .comment(
-                            "Password yang harus diucapkan saat verifikasi, selain suara yang cocok.",
-                            "Pemain harus mengucapkan password ini dan suaranya harus cocok.",
-                            "Kosongkan untuk menonaktifkan password.",
-                            "Set dengan: /voicedoor setpassword <password>"
+                            "Password ANGKA yang harus diucapkan saat verifikasi, selain suara yang cocok.",
+                            "Dicek persis 100%: semua angka harus benar dan berurutan, tanpa tambahan.",
+                            "\"1 2 3 4 5\" dan \"12345\" dianggap sama. Kosongkan untuk menonaktifkan.",
+                            "Nilai yang bukan angka (misal password kata versi lama) direset ke default.",
+                            "Set dengan: /voicedoor setpassword <angka>"
                     )
-                    .define("password", "kopdes jaya jaya jaya");
+                    .define("password", DEFAULT_PASSWORD,
+                            o -> o instanceof String s && normalizePassword(s) != null);
+
+            requirePassphrase = builder
+                    .comment(
+                            "Passphrase angka acak: setiap percobaan, pemain diminta mengucapkan",
+                            "angka acak (misal \"4 7 2 9\") selain suaranya harus cocok.",
+                            "Mencegah rekaman suara pemilik dipakai ulang. Butuh internet di server API.",
+                            "Default mati. Atur dengan: /voicedoor passphrase on|off"
+                    )
+                    .define("requirePassphrase", false);
 
             builder.pop();
         }

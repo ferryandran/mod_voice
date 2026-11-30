@@ -198,6 +198,7 @@ public class GarageDoorHandler {
                     ? response.optBoolean("voice_ok", false)
                     : (similarity >= VoiceDoorConfig.threshold());
             boolean passwordOk = response.optBoolean("password_ok", true);
+            boolean passphraseOk = response.optBoolean("passphrase_ok", true);
             String detectedSpeaker = response.optString("detected_speaker",
                     response.optString("speaker", entry.ownerName));
             String transcript = response.optString("transcript", "");
@@ -237,7 +238,8 @@ public class GarageDoorHandler {
                 data.setDirty();
             } else {
                 String reason = response.isSuccess()
-                        ? com.voicedoor.blockentity.VoiceDoorBlockEntity.buildRejectionReason(similarity, voiceOk, passwordOk, transcript)
+                        ? com.voicedoor.blockentity.VoiceDoorBlockEntity.buildRejectionReason(similarity, voiceOk, passwordOk, passphraseOk,
+                                response.optString("error", ""), transcript)
                         : response.errorMessage();
                 player.sendSystemMessage(Component.translatable("message.voicedoor.rejected", reason));
                 if (transcript != null && !transcript.trim().isEmpty()) {

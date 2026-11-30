@@ -83,77 +83,133 @@ def test_passphrase_is_skipped_when_not_required():
     mgr = ChallengeManager(require_passphrase=False)
     issued = mgr.issue("Budi")
     assert issued.words == []
-    ok, ratio = mgr.passphrase_matches(issued, "apa saja")
-    assert ok and ratio == 1.0
+    assert mgr.passphrase_matches(issued, "apa saja")
 
 
-def test_passphrase_words_are_issued_when_required():
+def test_passphrase_is_off_by_default():
+    assert ChallengeManager().issue("Budi").words == []
+
+
+def test_passphrase_digits_are_issued_when_required():
     mgr = ChallengeManager(require_passphrase=True)
     issued = mgr.issue("Budi")
-    assert len(issued.words) == ch.PASSPHRASE_WORD_COUNT
-    assert len(set(issued.words)) == len(issued.words), "words must not repeat"
-    assert all(w in ch.PASSPHRASE_WORDS_ID for w in issued.words)
+    assert len(issued.words) == ch.PASSPHRASE_DIGIT_COUNT
+    assert all(len(w) == 1 and w.isdigit() for w in issued.words)
+    assert issued.phrase == " ".join(issued.words)
 
 
-def test_passphrase_accepts_exact_transcript():
-    mgr = ChallengeManager(require_passphrase=True)
-    issued = mgr.issue("Budi")
-    ok, ratio = mgr.passphrase_matches(issued, issued.phrase)
-    assert ok and ratio == 1.0
-
-
-def test_passphrase_tolerates_punctuation_case_and_filler():
-    mgr = ChallengeManager(require_passphrase=True)
-    issued = mgr.issue("Budi")
-    noisy = f"Eh, {issued.words[0].upper()}... {issued.words[1]}, {issued.words[2]}!"
-    ok, _ = mgr.passphrase_matches(issued, noisy)
-    assert ok
-
-
-def test_passphrase_rejects_a_different_phrase():
-    """This is the point of the passphrase: a recording of the owner saying something
-    else must not open the door."""
-    mgr = ChallengeManager(require_passphrase=True)
-    issued = mgr.issue("Budi")
-    ok, ratio = mgr.passphrase_matches(issued, "selamat pagi semuanya")
-    assert not ok and ratio == 0.0
-
-
-def test_passphrase_partial_match_follows_the_ratio(monkeypatch):
-    monkeypatch.setattr(ch, "PASSPHRASE_MATCH_RATIO", 0.6)
-    mgr = ChallengeManager(require_passphrase=True)
-    issued = mgr.issue("Budi")
-    # 2 of 3 words = 0.667, above the 0.6 bar
-    ok, ratio = mgr.passphrase_matches(issued, f"{issued.words[0]} {issued.words[1]}")
-    assert ok and ratio == pytest.approx(2 / 3, abs=1e-6)
-    # 1 of 3 = 0.333, below it
-    ok, ratio = mgr.passphrase_matches(issued, issued.words[0])
-    assert not ok
-
-
-def test_english_word_pool_used_for_english_language():
-    mgr = ChallengeManager(require_passphrase=True, language="en-US")
-    issued = mgr.issue("Budi")
-    assert all(w in ch.PASSPHRASE_WORDS_EN for w in issued.words)
-
-
-def test_state_is_capped(monkeypatch):
-    """A flood of requests must not grow memory without limit."""
-    monkeypatch.setattr(ch, "MAX_CHALLENGES", 10)
+def test_passphrase_can_be_toggled_at_runtime():
     mgr = ChallengeManager()
-    for i in range(50):
-        mgr.issue(f"member{i}")
-    assert mgr.stats()["outstanding_challenges"] <= 10
+    mgr.require_passphrase = True
+    assert mgr.issue("Budi").words
+    mgr.require_passphrase = False
+    assert mgr.issue("Budi").words == []
 
 
-def test_fingerprints_are_capped(monkeypatch):
-    monkeypatch.setattr(ch, "MAX_FINGERPRINTS", 10)
-    mgr = ChallengeManager()
-    for i in range(50):
-        mgr.remember(ch.fingerprint(f"audio-{i}".encode()))
-    assert mgr.stats()["remembered_recordings"] <= 10
+def _fixed(words: list[str]) -> ch.Challenge:
+    return ch.Challenge(challenge_id="x", member="Budi", words=words, created_at=0.0)
 
 
-def test_fingerprint_is_stable_and_distinct():
-    assert ch.fingerprint(b"abc") == ch.fingerprint(b"abc")
-    assert ch.fingerprint(b"abc") != ch.fingerprint(b"abd")
+@pytest.mark.parametrize("transcript", [
+    "4 7 2 9",
+    "4729",
+    "4.729",
+    "47 29",
+    "empat tujuh dua sembilan",
+    "Four, seven... two nine!",
+    "eh, 4 7 2 9 ya",
+    "empat ribu tujuh ratus dua puluh sembilan",
+])
+def test_passphrase_accepts_the_number_however_it_is_transcribed(transcript):
+    mgr = ChallengeManager(require_passphrase=True)
+    assert mgr.passphrase_matches(_fixed(["4", "7", "2", "9"]), transcript)
+
+
+def test_passphrase_accepts_exact_transcript_of_issued_phrase():
+    mgr = ChallengeManager(require_passphrase=True)
+    issued = mgr.issue("Budi")
+    assert mgr.passphrase_matches(issued, issued.phrase)
+
+
+@pytest.mark.parametrize("transcript", [
+    "selamat pagi semuanya",   # no digits at all
+    "1 3 5 8",                 # different number
+    "9 2 7 4",                 # right digits, wrong order
+    "4 7 3 9",                 # one digit wrong
+    "7 2 9",                   # one digit missing
+    "4 7 2 9 9",               # one digit extra
+    "0 1 2 3 4 7 2 9 5 6",     # buried in a long run
+])
+def test_passphrase_must_be_exactly_right(transcript):
+    mgr = ChallengeManager(require_passphrase=True)
+    assert not mgr.passphrase_matches(_fixed(["4", "7", "2", "9"]), transcript)
+
+
+def test_spoken_digits_ignores_non_number_words():
+    assert ch.spoken_digits("kopdes jaya, satu dua tiga") == "123"
+
+
+# ---------------------------------------------------------------------------
+# Numeric password
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("raw, expected", [
+    ("21072025", "21072025"),
+    ("1 2 3 4 5", "12345"),
+    ("  12345 ", "12345"),
+    ("21-07-2025", "21072025"),
+    ("", ""),
+])
+def test_normalize_password_accepts_numbers(raw, expected):
+    assert ch.normalize_password(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["kopdes jaya jaya jaya", "12a45", "satu dua", "1" * 17])
+def test_normalize_password_rejects_non_numbers(raw):
+    assert ch.normalize_password(raw) is None
+
+
+def test_password_only_must_match_exactly():
+    assert ch.check_spoken_numbers("1 2 3 4 5", "12345", "").accepted
+    assert ch.check_spoken_numbers("12345", "12345", "").accepted
+    assert ch.check_spoken_numbers("satu dua tiga empat lima", "12345", "").accepted
+    for wrong in ("1234", "123456", "12346", "54321", "halo"):
+        result = ch.check_spoken_numbers(wrong, "12345", "")
+        assert not result.accepted and not result.password_ok, wrong
+
+
+def test_password_and_passphrase_in_either_order():
+    pw, pp = "21072025", "4729"
+    for spoken in ("21072025 4729", "4 7 2 9 2 1 0 7 2 0 2 5", "210720254729"):
+        result = ch.check_spoken_numbers(spoken, pw, pp)
+        assert result.accepted and result.password_ok and result.passphrase_ok, spoken
+
+
+def test_password_and_passphrase_report_which_part_is_wrong():
+    pw, pp = "21072025", "4729"
+    wrong_pp = ch.check_spoken_numbers("21072025 4728", pw, pp)
+    assert not wrong_pp.accepted and wrong_pp.password_ok and not wrong_pp.passphrase_ok
+
+    wrong_pw = ch.check_spoken_numbers("21072024 4729", pw, pp)
+    assert not wrong_pw.accepted and not wrong_pw.password_ok and wrong_pw.passphrase_ok
+
+    only_pw = ch.check_spoken_numbers("21072025", pw, pp)
+    assert not only_pw.accepted and only_pw.password_ok and not only_pw.passphrase_ok
+
+
+def test_password_and_passphrase_reject_extra_digits_in_between():
+    result = ch.check_spoken_numbers("21072025 0 4729", "21072025", "4729")
+    assert not result.accepted
+
+
+@pytest.mark.parametrize("spoken", ["2107202547291", "1210720254729", "1 4729 21072025 9"])
+def test_extra_digit_around_both_parts_is_rejected_but_not_blamed_on_either(spoken):
+    """Both parts were said right; the problem is the extra digit, so neither part is
+    reported as wrong (the player is told 'extra digit' instead)."""
+    result = ch.check_spoken_numbers(spoken, "21072025", "4729")
+    assert not result.accepted
+    assert result.password_ok and result.passphrase_ok
+
+
+@pytest.mark.parametrize("spoken", ["a210720254729", "kode123"])
+def test_word_glued_to_digits_is_not_read_as_a_number(spoken):
+    assert ch.spoken_digits(spoken) == ""

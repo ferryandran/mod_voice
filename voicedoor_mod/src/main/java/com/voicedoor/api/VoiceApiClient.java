@@ -161,6 +161,13 @@ public final class VoiceApiClient {
         return obj.toString();
     }
 
+    /** Body JSON {@code {"key": true|false}}. */
+    public static String jsonObject(String key, boolean value) {
+        JsonObject obj = new JsonObject();
+        obj.addProperty(key, value);
+        return obj.toString();
+    }
+
     public static boolean tryPostFormAsync(String path, MultipartBody body, ResponseHandler handler) {
         return submit(() -> handler.accept(postForm(path, body)));
     }

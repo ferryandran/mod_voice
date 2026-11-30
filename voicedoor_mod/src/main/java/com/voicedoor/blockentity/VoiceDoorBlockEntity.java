@@ -292,6 +292,7 @@ public class VoiceDoorBlockEntity extends BlockEntity {
                     ? response.optBoolean("voice_ok", false)
                     : (similarity >= VoiceDoorConfig.threshold());
             boolean passwordOk = response.optBoolean("password_ok", true);
+            boolean passphraseOk = response.optBoolean("passphrase_ok", true);
             String detectedSpeaker = response.optString("detected_speaker",
                     response.optString("speaker", ownerName));
             String transcript = response.optString("transcript", "");
@@ -319,7 +320,8 @@ public class VoiceDoorBlockEntity extends BlockEntity {
                 openDoor(level, doorPos);
             } else {
                 String reason = response.isSuccess()
-                        ? buildRejectionReason(similarity, voiceOk, passwordOk, transcript)
+                        ? buildRejectionReason(similarity, voiceOk, passwordOk, passphraseOk,
+                                response.optString("error", ""), transcript)
                         : response.errorMessage();
                 player.sendSystemMessage(Component.translatable("message.voicedoor.rejected", reason));
                 if (transcript != null && !transcript.trim().isEmpty()) {
@@ -338,9 +340,15 @@ public class VoiceDoorBlockEntity extends BlockEntity {
 
     /**
      * Bangun pesan penolakan yang menjelaskan secara detail apa yang salah:
-     * suaranya, passwordnya, atau keduanya.
+     * suaranya, password/angkanya, atau keduanya.
+     *
+     * <p>Untuk bagian angka, pesan dari server ({@code error}) diutamakan karena lebih
+     * tepat: server tahu kalau transkripsi gagal (internet mati), ada angka tambahan, atau
+     * angka acak mana yang diminta. Flag {@code password_ok}/{@code passphrase_ok} hanya
+     * cadangan untuk server versi lama yang tidak mengirim {@code error}.
      */
     public static String buildRejectionReason(double similarity, boolean voiceOk, boolean passwordOk,
+                                              boolean passphraseOk, String serverError,
                                               String transcript) {
         StringBuilder reason = new StringBuilder();
         double threshold = VoiceDoorConfig.threshold();
@@ -352,9 +360,22 @@ public class VoiceDoorBlockEntity extends BlockEntity {
         } else if (!voiceOk) {
             reason.append("Suara bukan member/pemilik pintu");
         }
-        if (!passwordOk) {
+        String numberError = serverError == null ? "" : serverError.trim();
+        if (numberError.endsWith(".")) {
+            numberError = numberError.substring(0, numberError.length() - 1);
+        }
+        if (!numberError.isEmpty()) {
             if (reason.length() > 0) reason.append(" | ");
-            reason.append("Password salah");
+            reason.append(numberError);
+        } else {
+            if (!passwordOk) {
+                if (reason.length() > 0) reason.append(" | ");
+                reason.append("Password salah");
+            }
+            if (!passphraseOk) {
+                if (reason.length() > 0) reason.append(" | ");
+                reason.append("Angka passphrase salah");
+            }
         }
         if (reason.length() == 0) {
             reason.append("Verifikasi gagal");

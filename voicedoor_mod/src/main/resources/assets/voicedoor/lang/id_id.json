@@ -105,6 +105,7 @@
   "message.voicedoor.help_enroll": "/voicedoor enroll <member> - bangun ulang voiceprint dari sample tersimpan",
   "message.voicedoor.help_reload": "/voicedoor reload - tampilkan konfigurasi yang berlaku",
   "message.voicedoor.help_registerfile": "/voicedoor registerfile <member> [folder] - daftarkan file audio (.ogg/.wav/.mp3/.flac) dari dataset tanpa rekam ulang (folder default: voice/data/raw/<member>/)",
-  "message.voicedoor.help_password": "/voicedoor password <on|off|status|toggle> [kata] - hidupkan/matikan/cek status kata sandi",
-  "message.voicedoor.help_setpassword": "/voicedoor setpassword <password> - atur kata sandi suara yang harus diucapkan (default: 'kopdes jaya jaya jaya')"
+  "message.voicedoor.help_password": "/voicedoor password <on|off|status|toggle> [angka] - hidupkan/matikan/cek status password angka",
+  "message.voicedoor.help_setpassword": "/voicedoor setpassword <angka> - atur password angka yang harus diucapkan, dicek persis (default: '21072025')",
+  "message.voicedoor.help_passphrase": "/voicedoor passphrase <on|off|status|toggle> - wajibkan pemain mengucapkan angka acak (misal '4 7 2 9') tiap percobaan (default: mati)"
 }

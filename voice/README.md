@@ -5,7 +5,7 @@ Komponen Python dari [VoiceDoor](../README.md). Dua peran dalam satu folder:
 | Jalankan ini | Untuk apa | Butuh berapa orang? |
 |---|---|---|
 | **`voice_api_server.py`** | **API yang dipakai mod Minecraft.** Speaker *verification*: "apakah ini benar Budi?" | 1 |
-| `app.py` (Streamlit) | UI eksplorasi dataset. Closed-set *identification*: "di antara anggota keluarga, ini siapa?" | minimal 2 |
+| `app.py` (Streamlit) | UI eksplorasi dataset. Halaman **Enroll & Verify (ECAPA)** memakai metode yang sama dengan pintu; halaman lain memakai closed-set *identification*: "di antara anggota keluarga, ini siapa?" | 1 (Enroll & Verify) / minimal 2 (classifier) |
 
 **Kalau kamu memasang mod Minecraft, yang kamu butuhkan adalah `voice_api_server.py`.** UI Streamlit sifatnya opsional — berguna untuk melihat dataset, membandingkan model, dan memeriksa spektrogram, tapi pintu tidak memerlukannya sama sekali.
 
@@ -69,7 +69,8 @@ Token dibuat otomatis saat pertama jalan dan disimpan di `.api_token` (sudah di-
 | `--host 0.0.0.0` | Terima koneksi dari jaringan (default hanya localhost) |
 | `--port 5000` | Port |
 | `--threshold 0.55` | Ambang cosine similarity, lebih tinggi = lebih ketat |
-| `--require-passphrase` | Pemain harus mengucapkan frasa acak. Anti-replay terkuat, **butuh internet** |
+| `--require-passphrase` / `--no-require-passphrase` | Paksa passphrase angka acak ON/OFF. Tanpa opsi ini dipakai setelan tersimpan terakhir (default OFF). Biasanya diatur dari game: `/voicedoor passphrase on\|off`. Anti-replay terkuat, **butuh internet** |
+| `--password <angka>` | Password angka yang harus diucapkan, dicek persis 100%. Tanpa opsi ini dipakai password tersimpan terakhir, atau `21072025` kalau belum pernah diatur (password kata versi lama juga diganti default). `--password ''` menonaktifkannya. Bisa juga diatur dari game: `/voicedoor setpassword` |
 | `--language id-ID` | Bahasa frasa dan transkripsi |
 | `--no-challenge` | Matikan challenge sekali-pakai. Tidak disarankan |
 | `--no-auth` | Matikan token. **Hanya untuk tes lokal** |
@@ -89,6 +90,10 @@ Semua kecuali `/health` butuh header `X-VoiceDoor-Token`.
 |---|---|---|
 | GET | `/health` | Health check, tanpa autentikasi |
 | GET | `/status` | Voiceprint terdaftar, ambang, status proteksi replay |
+| GET | `/password` | Status password angka (aktif/tidak); isi password-nya sengaja tidak dikirim |
+| POST | `/password` | Ganti password angka. Body: `password`, angka saja (`12345` atau `1 2 3 4 5`; kosong = nonaktifkan; selain angka ditolak 400). Dipakai `/voicedoor password` & `setpassword` |
+| GET | `/passphrase` | Status passphrase angka acak (`require_passphrase`) |
+| POST | `/passphrase` | Hidupkan/matikan passphrase angka. Body: `enabled` (true/false). Dipakai `/voicedoor passphrase` |
 | POST | `/challenge` | Terbitkan challenge sekali-pakai. Body: `member` |
 | POST | `/verify` | Verifikasi suara. Form: `audio`, `member`, `challenge_id`, `threshold?` |
 | POST | `/register` | Simpan sample lalu perbarui voiceprint. Form: `audio`, `member` |
@@ -183,9 +188,10 @@ Buka http://localhost:8501.
 | Register Member | Rekam atau unggah sample, disimpan sebagai WAV 16 kHz mono |
 | Train Model | Latih SVM / Random Forest / MLP, tampilkan akurasi dan confusion matrix |
 | Identify Voice | Prediksi siapa yang bicara, grafik probabilitas, transkrip, spektrogram |
+| **Enroll & Verify (ECAPA)** | **Metode yang sama dengan pintu.** Enroll voiceprint ECAPA per member (tanpa training), lalu tes rekaman: cosine similarity vs threshold (diterima/ditolak), skor ke semua voiceprint, peringatan kalau suara lebih mirip member lain. Cocok untuk kalibrasi threshold |
 | Dataset | Sample dan durasi per member, hapus sample atau member |
 
-UI ini memakai classifier closed-set, jadi butuh **minimal 2 member** dan perlu dilatih ulang setiap ada perubahan anggota. Pintunya tidak.
+Halaman Train Model dan Identify Voice memakai classifier closed-set, jadi butuh **minimal 2 member** dan perlu dilatih ulang setiap ada perubahan anggota. Halaman **Enroll & Verify (ECAPA)** tidak: cukup 1 member, dan voiceprint yang di-enroll di sini langsung dipakai pintu (file yang sama, `models/enrollments.json`).
 
 ---
 
@@ -211,7 +217,7 @@ UI ini memakai classifier closed-set, jadi butuh **minimal 2 member** dan perlu 
 **Proteksi replay** (`src/challenge.py`)
 - Challenge sekali-pakai, kedaluwarsa 45 detik, terikat ke satu member.
 - Fingerprint SHA-256 audio yang sudah pernah berhasil, diingat 15 menit.
-- Opsional: frasa acak yang harus diucapkan, dicek lewat speech-to-text dengan pencocokan bag-of-words (transkripsi sering menjatuhkan satu kata; menuntut transkrip sempurna membuat pintunya tidak bisa dipakai).
+- Opsional (default mati): 4 angka acak yang harus diucapkan, dicek lewat speech-to-text. Angka dibaca baik sebagai digit (`4729`, `4 7 2 9`) maupun kata (`empat tujuh dua sembilan`) dan harus **persis 100%**: semua benar, berurutan, tanpa angka tambahan. Kalau password juga aktif, keduanya diucapkan dalam satu rekaman, urutan bebas (password lalu angka, atau sebaliknya).
 
 **Classifier closed-set** (`src/train.py`, `src/predict.py`) — hanya untuk UI Streamlit
 - Split 80/20 **dikelompokkan per rekaman**, jadi segmen dari satu file tidak pernah muncul di train dan test sekaligus. Tanpa ini akurasinya terlihat jauh lebih tinggi dari kenyataan.
@@ -245,7 +251,7 @@ Test yang bertanda `slow` memuat checkpoint ECAPA sungguhan dan berjalan end-to-
 | `Could not load the ECAPA model` | Jalan pertama butuh internet. Periksa koneksi dan apakah `pretrained_models/` bisa ditulis. |
 | Orang lain diterima sebagai pemilik | Naikkan ambang (0.55–0.60) dan tambah sample yang lebih bervariasi. Ukur dulu dengan `verify.py check`. |
 | Pemilik sendiri sering ditolak | Kohesi enrollment rendah. Rekam ulang dalam satu sesi, lalu `enroll` lagi. |
-| Frasa tidak pernah cocok | Transkripsi butuh internet. Tanpa itu, jangan pakai `--require-passphrase`. |
+| Angka passphrase tidak pernah cocok | Transkripsi butuh internet. Tanpa itu, matikan dengan `/voicedoor passphrase off`. Ucapkan angkanya satu per satu. |
 | Terlalu banyak percobaan | Rate limit 12 per menit per member. Tunggu satu menit. |
 
 ---
